@@ -1,17 +1,12 @@
-# The web version (web/, scripts/build-web.sh) on GitHub Pages, rebuilt on every push to main that touches it.
-# Pages cannot send the COOP/COEP headers the WebAssembly threads need: web/app/public/sw.js adds them
-# (the first visit reloads once).
+# Deploy the pre-built Simplified Chinese kepyur web app to GitHub Pages.
+# The site/ directory contains the Svelte UI (localized) plus the official wasm radio core (build 7feb5e0).
 name: pages
 
 on:
   push:
     branches: [main]
     paths:
-      - 'web/**'
-      - 'native/**'
-      - 'third_party/**'
-      - 'scripts/build-web.sh'
-      - 'shell.nix'
+      - 'site/**'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -29,45 +24,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-
-      # devourer only: its own submodules are vendor driver trees the build does not use
-      - name: Submodules
-        run: |
-          rm -rf third_party/libusb third_party/wifi-sdr
-          git clone --no-checkout https://github.com/libusb/libusb.git third_party/libusb
-          git -C third_party/libusb checkout 15a7ebb4d426c5ce196684347d2b7cafad862626
-          git clone --no-checkout https://github.com/gilankpam/wifi-sdr.git third_party/wifi-sdr
-          git -C third_party/wifi-sdr checkout 802ecaeab7fb49e10682771750200ab4d64227c0
-          rm -rf third_party/wifi-sdr/external/devourer third_party/wifi-sdr/external/libusb
-          git clone --no-checkout https://github.com/snokvist/devourer third_party/wifi-sdr/external/devourer
-          git -C third_party/wifi-sdr/external/devourer checkout aa669e87aee57629516e8daf8a09a2035e2151e2
-          git clone --no-checkout https://github.com/libusb/libusb.git third_party/wifi-sdr/external/libusb
-          git -C third_party/wifi-sdr/external/libusb checkout 15a7ebb4d426c5ce196684347d2b7cafad862626
-
-      - uses: cachix/install-nix-action@v32
-      # the Nix store between runs: the mipsel cross binutils are not in cache.nixos.org (built from source)
-      - uses: DeterminateSystems/magic-nix-cache-action@v15
-        with:
-          use-flakehub: false
-      # emscripten's system libraries (libc, libc++ with threads, wasm exceptions, SIMD), built on first use
-      - uses: actions/cache@v6
-        with:
-          path: build/web/emcache
-          key: emcache-${{ hashFiles('shell.nix', 'web/CMakeLists.txt') }}
-      # the page's npm packages (web/app: Svelte, Vite)
-      - uses: actions/cache@v6
-        with:
-          path: ~/.npm
-          key: npm-${{ hashFiles('web/app/package-lock.json') }}
-
-      # the web shell: emscripten, Node, cmake, mipsel binutils (no Android SDK/NDK)
-      - name: Build
-        run: nix-shell --arg web true --run scripts/build-web.sh
-
       - uses: actions/upload-pages-artifact@v5
         with:
-          path: build/web/site
-
+          path: site
   deploy:
     needs: build
     runs-on: ubuntu-latest
