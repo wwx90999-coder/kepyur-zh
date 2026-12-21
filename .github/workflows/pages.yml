@@ -33,8 +33,16 @@ jobs:
       # devourer only: its own submodules are vendor driver trees the build does not use
       - name: Submodules
         run: |
-          git submodule update --init third_party/libusb third_party/wifi-sdr
-          git -C third_party/wifi-sdr submodule update --init external/devourer
+          rm -rf third_party/libusb third_party/wifi-sdr
+          git clone --no-checkout https://github.com/libusb/libusb.git third_party/libusb
+          git -C third_party/libusb checkout 15a7ebb4d426c5ce196684347d2b7cafad862626
+          git clone --no-checkout https://github.com/gilankpam/wifi-sdr.git third_party/wifi-sdr
+          git -C third_party/wifi-sdr checkout 802ecaeab7fb49e10682771750200ab4d64227c0
+          rm -rf third_party/wifi-sdr/external/devourer third_party/wifi-sdr/external/libusb
+          git clone --no-checkout https://github.com/snokvist/devourer third_party/wifi-sdr/external/devourer
+          git -C third_party/wifi-sdr/external/devourer checkout aa669e87aee57629516e8daf8a09a2035e2151e2
+          git clone --no-checkout https://github.com/libusb/libusb.git third_party/wifi-sdr/external/libusb
+          git -C third_party/wifi-sdr/external/libusb checkout 15a7ebb4d426c5ce196684347d2b7cafad862626
 
       - uses: cachix/install-nix-action@v32
       # the Nix store between runs: the mipsel cross binutils are not in cache.nixos.org (built from source)
