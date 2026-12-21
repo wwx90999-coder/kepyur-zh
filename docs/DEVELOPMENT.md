@@ -1,0 +1,436 @@
+# Kepyur: developer notes
+
+Android FPV receiver for spectating: analog video. A TP-Link Archer T4U v3 (RTL8812BU) plugged into the
+phone streams 40 MS/s raw IQ through [wifi-sdr](https://github.com/snokvist/wifi-sdr) (fork:
+`gilankpam/wifi-sdr`, branch `kepyur-android`) and [devourer](https://github.com/OpenIPC/devourer); kepyur
+scans the 5.8 GHz bands for analog video, lists the pilots it finds, and decodes the picked one in colour (NTSC and
+PAL; grey when the colour burst is too weak).
+
+Releases: CI (`.github/workflows/release.yml`) builds and signs both APKs when a `v*` tag is pushed; the tag must
+equal `v` + `versionName` (`android/app/build.gradle.kts`) and `CHANGELOG.md` must have a `## vX.Y.Z` section.
+Bump `versionCode` with every release.
+
+The latest phone and Quest APKs from `main` are the rolling **main** pre-release (tag `main-latest`), rebuilt by CI
+(`.github/workflows/android.yml`) on every push to `main`. They are debug builds signed with CI's key: when
+switching between it, a release, or a locally built kepyur, uninstall first (`adb uninstall com.kepyur.app`).
+
+The web version is the app's own decoder compiled to WebAssembly, talking to the adapter over WebUSB, at 20 MS/s
+(what WebUSB can carry); CI (`.github/workflows/pages.yml`) rebuilds it on every push to `main`.
+
+## Layout
+
+- `native/dsp/` — analog video decoder (`demod.cpp` the FM discriminator, `video.cpp` sync and fields, the rest
+  its modules: see "Weak signal" below), spectrum + pilot finding. No hardware.
+- `native/radio/` — the adapter (wifi-sdr `Receiver`) + a DSP thread: scan, watch, stream test. `radio.cpp` the
+  adapter, scan and status, `watch_analog.cpp` the watch's pipeline, `rules.cpp` the list and what is watched after
+  a scan.
+- `native/jni/` — the app's native side; frames go straight to the video Surface.
+- `native/tools/` — desktop: `kp_replay` (recordings), `kp_live` (adapter on this PC), `kp_sim`
+  (kp_live against a recording played back as a tunable adapter).
+- `native/tests/` — `ctest -L kp` in `build/desktop`.
+- `android/` — the app (Kotlin, plain Views). `web/` — the web version (`kepyur_web.cpp` + `site/`).
+  `scripts/` — build and phone helpers.
+
+## Build
+
+Everything comes from `shell.nix`:
+
+```sh
+git clone https://github.com/gilankpam/kepyur && cd kepyur
+git submodule update --init third_party/libusb third_party/wifi-sdr
+git -C third_party/wifi-sdr submodule update --init external/devourer
+nix-shell
+scripts/build-desktop.sh      # build/desktop/kp_replay, kp_live, kp_sim
+scripts/build-android.sh      # android/app/build/outputs/apk/phone/debug/app-phone-debug.apk
+scripts/build-android.sh quest  # the Quest build: .../apk/quest/debug/app-quest-debug.apk
+scripts/build-web.sh          # build/web/site; serve it with: node web/serve.mjs (http://localhost:8080)
+```
+
+## On the phone
+
+The adapter takes the USB-C port, so adb runs over Wi-Fi (Developer options → Wireless debugging):
+
+```sh
+scripts/phone.sh pair 192.168.1.23:37000 123456   # once ("Pair device with pairing code")
+scripts/phone.sh connect 192.168.1.23:41000       # the port on the Wireless debugging screen
+scripts/phone.sh install
+scripts/phone.sh usbtest    # 60 s at 40 MS/s + 60 s at 20 MS/s, then scan/watch; logs -> logs/
+scripts/phone.sh run        # normal start
+scripts/phone.sh scan       # while it runs: scan
+scripts/phone.sh tune 5769  # watch a frequency, found or not
+scripts/phone.sh logs NAME  # pull kepyur.log + logcat
+scripts/phone.sh record2    # while watching: record 5 s of both antennas into rec/ (see Two antennas)
+```
+
+## On the Quest 3 / 3S
+
+The `quest` build is an immersive app: the picture is fixed to the head like goggles, the readout
+and edge warnings beside it, black around it or your room (Settings › Quest view › Passthrough).
+The channel list, manual tune and settings open in a Horizon window over the scene: pinch with the
+left hand, palm toward you, or press the left controller's ≡. Picking a channel closes it.
+
+```sh
+export KEPYUR_FLAVOR=quest ANDROID_SERIAL=QUEST_IP:5555   # phone.sh drives the Quest build
+scripts/phone.sh install
+scripts/phone.sh run        # and scan / tune / logs as on the phone
+```
+
+Settings › Quest view: Passthrough (off by default), Picture size 30-60° (default 40°), Distance
+0.5-5 m, Stats. Passthrough costs CPU: Horizon holds the CPU at 1.65 GHz (level 3) while it is on,
+the speed of a flat app; with it off, levels 4-5 (1.92-2.05 GHz) are allowed (`trade_cpu_for_gpu_amount`
+-1). The headset's refresh follows the video (60 fps: 120 Hz). The picture and the overlay are
+Android-surface layers the compositor reads itself (`native/quest/`).
+
+The app runs on cpu3-5 alone (the `immersive` cpuset). Unasked, Horizon picks the CPU level by
+utilization (`crcs` in logcat: "Clock levels changed"), with dips to 1.65 GHz several times a minute and
+to 1.38 GHz during each adapter reopen; so the app asks for `XR_EXT_performance_settings` CPU
+sustained-high when the session begins. (`debug.oculus.cpuLevel`, if set over adb, pins the CPU until a
+reboot and hides this.)
+
+## Known issues
+
+**On a Quest the picture freezes for about 2.5 s, once every one to four minutes.** The adapter stops
+sending samples in the middle of the stream (the "jam"). The app notices after 0.2 s, tries a restart,
+then reopens the adapter (1.6-1.9 s) and carries on; the last frame stays up meanwhile. Seen on a
+Quest 3S, with both adapters tried (`2357:0138`, `2357:0115`); not on
+the desktop (15 minutes without one). How often depends on the USB-C adapter between the headset and
+the Wi-Fi adapter: 0.9 a minute with one, 0.26 with another (2026-11-30), so try another one, or a
+shorter path. The cause is not confirmed.
+
+## Desktop bench
+
+```sh
+build/desktop/kp_replay rec/demo.cs16            # lock numbers
+build/desktop/kp_replay rec/r4.cs16 --cnr 8      # with noise added (CNR in an 18 MHz channel)
+build/desktop/kp_replay rec/r4.cs16 --stabilize  # the stabilizer's time and corrections (Stabilize, below)
+build/desktop/kp_replay rec/r4.cs16 --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x484 -i -
+KP_SIM_FILE=rec/r4.cs16 build/desktop/kp_sim --scan   # scan -> watch without hardware
+build/desktop/kp_live --scan --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x484 -framerate 60 -fflags nobuffer -i -
+```
+
+Measured on bench recordings (R4 NTSC VTX on the bench): 96.5 % of lines locked, no lock losses
+over 10 s.
+
+## Weak signal
+
+Since 2026-12-04 the analog decoder is [fpvDROID](https://github.com/Auburn/fpvDROID)'s (GPL-2.0, a fork of
+kepyur; its picture processing came from [Play RX](https://github.com/scerstt/PlayRX)), taken at its `707d023`.
+What it does to keep a picture, each a `DecoderOpts` flag that `kp_replay` turns off to see the others by
+themselves:
+
+- `--no-hold`: the line grid held by the fold of many lines when single hsyncs are no longer found
+  (`line_hold.h`, `fold.h`; the status line says `held` and counts `holds`), such a signal acquired by that
+  fold (`acquire.h`) and its fields found by their half lines (`vert_sync.h`).
+- `--no-flywheel`: a field begun where the fields before say when its vertical sync is not found
+  (`field_rhythm.h`, `fields coasted`).
+- `--no-coast`: through a dropout the lines and fields run on for as long as the lock had lasted, 5 s at most,
+  instead of the lock being given up after half a second. The screen shows snow for that long.
+- `--no-filter`: a low-pass 7 to 13 MHz wide ahead of the discriminator while the sync is noisy
+  (`channel_filter.h`; the status line has `sync snr` and `filter N MHz at` its middle `(levels N spectrum N`: the
+  width each rule asks for), and the log a line each time it comes in or changes width), and what it takes of the
+  colour given back (`filter_colour.h`).
+- `--no-levels`: the sync levels follow a transmitter whose signal jumps or slides with the picture's
+  brightness (`sync_levels.h`).
+
+The picture is 720 x 484 (NTSC) / 720 x 576, BT.601's line with a sliver either side (`video_std.h`). The comb
+filter (`PictureOpts::comb`, always on: no setting) is the whole-line separator (`line_separator.h`), NTSC and
+PAL. `PictureOpts::smooth_lines` came with it and has no setting. A held signal counts as locked for the app
+(`watch.locked`, and `video.holding` beside it).
+
+**The chip's blind spot, and Settings' Analog at 40 MS/s.** The chip takes out what lies at its own centre (its
+DC, `dc_restore.h`), and it tunes on a 5 MHz grid: with the centre nearest the channel that hole is in the video's
+swing, on one brightness. On a strong signal the repair puts it back; on a weak one the repair is off, and that
+brightness is sparkles (recorded 2026-12-16, an R4 VTX about 2 dB over the noise, `rec/spot-5770` against
+`rec/spot-5765`, the same spot with the chip one grid step lower and the same 7 MHz filter: 93.4 → 96.4 % of lines,
+26 → 1 fields coasted, the noise on the worst brightness 3 dB down). At 40 MS/s a watch tunes the chip beside the
+channel (`rules.h analog_centre`: 4.5 to 7.5 MHz, fpvDROID's off-centre tuning; `kp_live --rate 40`), which clears
+any transmitter's swing. At 20 MS/s it does not: the stream ends 10 MHz from its centre, and no step serves every
+transmitter (the one that clears a shallow sync puts the DC on a deep one's tip).
+
+**How wide the filter is.** By the sync depth the decoder has from clean lines, smoothed over 0.3 s, and by that
+alone once there is one (2026-12-17). Before, the wider of two: six times the deepest sync seen in the last minute,
+and far enough to reach the sync tip where the spectrum shows it. Flights with an R4 VTX whose sync is 1.12 MHz deep
+(7 MHz) had the filter at 9 to 11 MHz in a quarter of the weak moments: where a fade ends the clean depth reads 1.4
+to 1.6 MHz for a few ms, and the deepest seen kept that. And on `rec/edge-near` with noise added the spectrum had
+the tip 1.5 MHz too far out: 10 MHz, against 7 the picture over its noise -2.0 → -0.4 dB at `--cnr 9` and -6.8 →
+-4.7 dB at 6 (lines 79.9 → 89.8 % and 39.4 → 50.0 %). The two old rules still size the filter of a watch that has
+had no clean lines yet. Flown since, before the smoothing: 7 MHz every time it came in, and four times 9 MHz for 3 to
+9 ms; with the smoothing not yet. Below about 60 % the lines figure of one replay
+jumps by several points with a start 10 ms later; judge a weak-signal change by the picture over its noise on a still
+scene, or over several `--start`s.
+
+Old decoder → this one, frames shown / lock losses / lines that found their hsync, noise added with `--cnr`:
+
+| recording | CNR | before | now |
+|---|---|---|---|
+| `r4`, 3 s (175 frames) | 8 dB | 173 / 0 / 95.9 % | 175 / 0 / 96.6 % |
+| | 6 dB | 151 / 0 / 91.0 % | 175 / 0 / 96.4 % |
+| | 4 dB | 50 / 0 / 73.0 % | 176 / 0 / 95.1 % |
+| | 3 dB | 9 / 1 / 0 % | 175 / 0 / 91.3 % |
+| | 2 dB | 0 / 11 / 0 % | 175 / 0 / 84.9 % |
+| `ab-still` antenna A, 5 s (297 frames) | 8 dB | 233 / 2 / 0 % | 296 / 0 / 92.5 % |
+| | 4 dB | 150 / 3 / 0 % | 297 / 0 / 82.2 % |
+| `ab-still` both combined | 4 dB | 262 / 1 / 0 % | 296 / 0 / 95.6 % |
+| `ab-still` Best | 4 dB | 224 / 1 / 0 % | 297 / 0 / 91.7 % |
+
+A frame counted is a picture in its place, not a clean one: at 2 to 3 dB it is mostly snow. With `--no-filter`
+the lines locked are the old decoder's (84.1 % at 5 dB on `r4`) and the frames are all still there: the filter
+is what finds the hsyncs, the hold and the flywheel what keeps the fields. Not measured: a real weak signal,
+a flight, a PAL recording (the tests' PAL is synthetic).
+
+Not fpvDROID's as it was: the front end keeps kepyur's hand-vectorised DC sum and halfband, the channel filter is
+four outputs at a time by hand, the luma, colour and sync filters run in one pass a piece ahead of the pulse
+tracking (`picture_filters.cpp`, rings twice as long: `rings.h`), with the sync path's low-pass in the picture
+filters' spare lane and its median without branches. For that the comb filter is taken when the decoder is made
+(fpvDROID switches it while decoding). Same lock counters as fpvDROID's code on eleven replays; picture bytes
+0.001 to 0.02 % apart, the comb filter's on a clean signal 4.8 % (by one level), and 6.5 % on a signal with
+nothing left of it (sync snr under 2). CPU per second of signal, old → fpvDROID's as it was → now: this PC (GCC) demod 73 → 127 → 73 ms
+and decode 92 → 170 → 130 ms; a phone's mid core (vivo V2413 cpu4, the NDK's Clang, `kp_replay` on
+`bench.cs16`) demod 141 → 194 → 143 and decode 264 → 318 → 263-270. The channel filter, while in, adds 43 ms
+(PC) and 82 ms (that core) to the demod at 40 MS/s. The Quest has not been measured.
+
+Taken from fpvDROID on 2026-12-09 (branch `fpvdroid-backports`), none of it run on hardware here:
+
+- **A signal acquired upside down is acquired again** (a0efd2d): the grey flicker after a VTX power cycle.
+  `acquire.h` `UpsideDown`; test `acquired_upside_down_then_upright`.
+- **Combine on a weak signal** (f565441): where neither antenna's estimate reads a carrier, the antenna whose weak
+  reading is higher, not A alone. `dsp/m2m4.h`; `kp_combine_test`.
+- **Auto gain is the app's** (dcb5b75): a fixed 15 dB with the chip's frame detector off, 0 dB while the stream is
+  clipped. `radio/rules.h` `AnalogGain`; `kp_radio_unit`. With a fixed gain wifi-sdr gives a 20 MS/s stream the
+  chip's 20 MHz receive filter (wifi-sdr #39): until then every 20 MS/s watch had the 40 MHz one and 10 to 20 MHz
+  from the centre folded in (fpvDROID measured 2 dB on a weak signal). `set_gain(< 0)` has the chip's control, and
+  the folding, back.
+- **The adapter's DC filter undone** (Blind spot repair, 3f57a59 as of fpvDROID 565a8b6): `dsp/dc_restore.*` and
+  `radio/blind_spot_repair.*` as they are, ahead of the combiner; on by default, off with `--ez undc false`
+  (phone), `kp_live --no-undc`; `kp_replay --undc` does it on a recording. ctest `dc`.
+  On our own recordings (PC, 2026-12-09): `rec/ab-still` (40 MS/s, both antennas, strong) reads 12.6 dB on each
+  antenna's constant-envelope estimate as recorded and 25 dB with `--undc`, the same 176 frames and 96.6 % of
+  lines either way; it costs about 77 ms a second of IQ there (two antennas at 40 MS/s; a 20 MS/s watch of one
+  antenna has a quarter of the samples). `rec/rec-164411` (20 MS/s) comes out the same with and without. Both
+  were recorded with the chip's gain control on, which the repair stands aside for while it steps.
+
+**Taken from fpvDROID on 2026-12-15** (565a8b6..ea1b779, branch `fpvdroid-sync`): each of their commits cherry-picked
+with its author and message (`git log --author=Jordan`; what kepyur changed in one is its `kepyur:` paragraph, its
+source the last line). Nothing of it run on a phone, a Quest or an adapter; `ctest -L kp` (76), the web, phone and
+Quest builds.
+
+- **Analog**: the fold's read before its sums fixed; colour line by line only on clean bursts; the sync low-pass
+  four samples a step with the comb filter (`biquad.h` `FourAhead`); the channel filter wide enough for the sync tip
+  and placed where the signal lies (`dsp/carrier_span.*`; a weak VTX 2-3 MHz off the tuning now acquires).
+- **Analog Auto gain** is theirs (`radio/analog_gain.*`, `docs/analog-gain.md`): 30 dB for a weak signal, 15 or 0
+  for a strong one (a second at the receiver's ceiling), up at once when it collapses; only banks the chip stamped
+  at the pick are read. Their gain owner (`GainControl`, `StampedGain`) is not taken: `watch_analog.cpp`
+  `watch_gain_analog` does that part. Their levels are from a Pixel 8 Pro: not checked on the T4U or T3U Plus.
+- **Low latency on the phone**: no compositor auto refresh where the swaps are seen to reach it (`front_buffer.h`;
+  a Pixel 10 Pro XL's picture froze until a tap); after 8 that do not, it is started again with auto refresh.
+
+Not taken: their analog speed work (4765a41: it meets kepyur's own vectorised demod), the analog DVR (ea1b779), the
+USB stream's framing rewrite and the patched wifi-sdr it needs (1b94654, a387d56), the spectrum tab (ac45db5).
+
+fpvDROID syncs take only its analog and shared changes; its HDZero code is left out.
+
+## Picture grade
+
+The edges turn amber when the watch's status says `"picture":"poor"` (`radio/picture_grade.h`): a half second's
+mean of the sync's depth over its noise under a line, ok again past a second one. Lines in `radio/radio.h`, set on
+recordings (2026-12-17) by where a frame turns hard to fly on; not yet checked in the air.
+
+- **Analog, `sync_snr`** (the sync's depth over its noise): poor under 7, ok over 9. `kp_replay` prints it.
+
+  | recording | sync snr (per second) | picture |
+  |---|---|---|
+  | `rec-164411`, `edge-near`, `ab-still` | 110-270 | clean |
+  | `ab-move` | 20-72 | clean |
+  | `ab-still --cnr 3` | 15-17 (4.5 the first second) | sparkles, flyable |
+  | `edge-snowy`, `spot-5765`, `spot-5770` | 10-14 | snowy, flyable |
+  | `edge-gone` (held) | 2.8-5.9 | the room barely there |
+  | `snow20`, `snow40` (held) | 1.6-3.5 | snow |
+
+  (`bench1m-*`, `edge1-4-*`, `far-*`: no analog carrier found, read 0, left out.)
+
+## Speed
+
+`kp_replay` ends with the CPU each stage took per second of signal, on one core. `scripts/phone.sh bench` builds it
+for arm64 and runs it on the phone or headset (no adapter: 1.2 s of `rec/ab-still.cs16`, one antenna and both, on a
+core of the fastest class and one of the next, with the core's clock read during the run).
+
+This PC, 5 s of `rec/ab-still.cs16` (R4 NTSC, 40 MS/s), ms of CPU per second of signal, before → after the
+2026-11-30 speed work. The device builds are the NDK's Clang, so beside GCC there is an x86-64 build by that
+compiler with the Android toolchain's flags, run here:
+
+| build | demod | decode | decode with the colour filter | combine (two antennas) | unpack, one / two antennas |
+|---|---|---|---|---|---|
+| GCC | 124 → 72 | 226 → 89 | 290 → 156 | 62 | |
+| NDK Clang, x86-64 | 63 → 57 | 248 → **75** | 303 → 129 | 44 | 21.6 → 7.9 / 43.1 → 18.6 |
+
+On a Quest 3S (`scripts/phone.sh bench`, 2026-11-30, headset awake, both decoders in one session; by the wall
+clock, so with whatever else the headset ran on that core):
+
+| core, clock read during the run | demod | decode | combine (two antennas) |
+|---|---|---|---|
+| cpu2 at the 1.65 GHz cap | 371–393 → 309 | 1050–1107 → **489–502** | 252 |
+| cpu0 at 1.92 GHz | 293 → 255 | 840 → 397 | 199 |
+
+Before, the decode thread needed more than the capped core had (the live run of that morning dropped 35 blocks
+a second from its queue); now it needs half of one. The gain is 2.2 × there against 3.3 × on the PC: the
+headset's core is held back by the filters' feedback (a biquad's next sample waits for the last one's two
+multiply-adds: 9 ns a sample for one section of four alone, 10.9 ns for both, 18 ns for the seven one after
+the other; timed there with the loop on its own). Stage times at the cap, of 490 ms: filters 215, their inputs
+and the sync median 65, sync tracking with the bursts, levels and frames 80, the picture 125.
+
+What changed (plain loops over straight arrays that the compilers vectorise; `dsp/vec.h`, four floats by the
+compilers' vector type, where they do not):
+
+- Decoder filters: the eight biquads a sample (sync, luma × 2 and its notch, chroma × 4) are two sections of
+  four side by side, over blocks of 1024 samples into the rings (the notch is the second section's fourth lane,
+  one sample behind: luma goes into its ring a sample late); the chroma oscillator is a table of turns from the
+  block's start; the sync path's median is a pass of its own.
+- Sync tracking goes straight to the next sample under the threshold (or overdue) between pulses: 9 in 10
+  samples, tested sixteen at a time.
+- Picture: per line, each pixel's place among the samples, then luma, chroma, U/V, PAL averaging and RGB as
+  separate passes in float (were double arithmetic, ring masks and range tests per pixel).
+- Halfband: even and odd places as straight arrays, six products for each output (the filter is the same from
+  both ends), four outputs at a time; the DC sum in four parts.
+- Radio: a bank's samples are cut from the 32-bit halves of the adapter's words, each antenna in its own loop.
+
+Output: the same up to rounding. Against the frames of the decoder before, on eleven cases (still and moving
+takes, 20 and 40 MS/s, 8 dB CNR, colour filter, woven, two antennas): 99.94–99.99 % of bytes equal, none more than
+1 apart (3 on the moving take), frames and locked lines the same. Simulated PAL (`fpv_sim.py`) the same, but for
+the first frame, where colour comes on 13 lines earlier in one case and later in the other: which way the first
+burst's ±45° is read is decided by rounding. The arm64 build under `qemu-aarch64` draws the same frames.
+
+Not measured: a watch on the Quest with this decoder (the status line's `cpu demod / decode`, drops), anything
+on the phone. Not done, by size on the Quest: the filters on a thread of their own (they are over half the
+decode), the combiner's sums on every 4th sample (it is the larger
+half of what two antennas add to the demod thread), the colour filter's own loop (two fifths of the decode with
+it on). Tried there, no gain: the filters in direct form 1 (14.7 ns a sample), their outputs stored whole and
+sorted after (11.6 ns).
+
+## Latency
+
+While watching, the app's label ends with the picture's age in ms when it is handed to the screen: the sum of the
+radio's stages, each averaged over the last second's frames (`native/radio/radio.h`, `note_display`). The parts
+are in the status (`"latency"`) and in the log's `status:` line:
+
+| part | what | how |
+|---|---|---|
+| usb queue | a bank of samples waiting for the DSP thread | measured |
+| demod | unpack, combine, demod of that bank | measured |
+| decode queue | its samples waiting for the decode thread (up to 26 ms when that thread is behind) | measured |
+| decode | from there to the finished frame | measured |
+| field | a field is shown when it is complete: its last line is new, its first most of a field old; the mean | from the standard: NTSC 7.9 ms, PAL 9.4 ms; 1.0 ms where the phone draws straight into the display's buffer: the field then goes up in strips of 32 lines as they are decoded (Settings → Video → Low latency, on by default); the same on the Quest, where every strip is posted to the picture's layer as it comes, the whole picture each time (485 posts a second, never over 0.7 ms for a buffer: the layer keeps the newest) |
+| display | copying the frame and posting it to the screen's queue | measured (the app; 0 in `kp_live`) |
+
+Not in it: the camera and VTX, the adapter and USB before a bank arrives (a bank is 0.2 ms long), the screen after
+the post (its compositor and refresh). `kp_sim` on this PC: 0.01 + 0.05 + 0.01 + 0.08 + 7.9 = 8.1 ms.
+
+## Stabilize
+
+Settings → Video → Stabilize (`Radio::set_stabilize`, `dsp/stabilize.h`): a shaking picture steadied from the
+picture alone, for a camera fixed to a wing or a ground vehicle. Analog video carries no gyro data.
+
+- **Measure.** Phase correlation in eight windows (two rows of four, 64 x 64 of the picture shrunk four times)
+  against the field before. A window whose peak is under 0.35 found nothing.
+- **Fit.** Shift, roll and zoom over the windows that agree within 2 px, at least three of them: torn lines or an OSD
+  redrawn in one window are outvoted. One row alone (the other in sky) gives shift and roll.
+- **Correct.** Steady travel (a turn, driving forward) is followed at once; of the rest, what is slower than about
+  0.5 s is followed and what is faster is cancelled, within what the 15 % zoom hides and 3 degrees of roll. The
+  decoder's picture grade at `poor` lets the roll correction go.
+- **Redraw.** One shift, roll and zoom of the field, each pixel from the four around where it comes from.
+
+It needs whole fields: no strips while it is on (the latency's `field` stage is 7.9 / 9.4 ms again) and its own time
+is in `decode`. Fields are shown with each line twice, so two fields sit a frame line apart: the stabilizer measures
+that too and takes most of it out.
+
+On this PC (Ryzen 9 7900, one core): 1.5 ms a field, about 0.6 ms of it the measure and 0.9 ms the redraw.
+`kp_replay REC.cs16 --stabilize` prints it for a recording, with how often nothing could be measured and the largest
+corrections; `--frames` then writes the steadied pictures. `kp_live --stabilize` and ctest `stabilize.*`, `sim`.
+
+| recording (camera standing still) | nothing to measure | largest corrections |
+|---|---|---|
+| `ab-still` | 1 of 296 fields | 2.2 px, 0.06° |
+| `ab-still --cnr 3` | 1 of 296 | 1.9 px, 0.16° |
+| `ab-still --cnr 1` | 7 of 297 | 9.8 px, 0.33° |
+| `edge-near` (snowy at first, a hand moving) | 1 of 295 | 2.5 px, 0.20° |
+| `rec-164411` (a flat floor, torn lines) | 1 of 175 | 3.8 px, 0.72° |
+
+(About 1 px of each is the two fields' line apart; the first field's is the rest in a clean one.)
+
+Not known (2026-12-20): everything on a real wing or rover. No recording of one exists; the tests' shake is made up
+(`native/tests/stabilize_tests.cpp`: bumps ringing at 8 Hz, a roll wobble at 2.5 Hz, steering, a steady turn, a
+picture that is half sky) and takes 75-90 % of the shift shake and 65-75 % of the roll out. Not in any test: near
+things sliding past far ones, motion blur, a rolling shutter's wobble inside a field, an OSD (it does not move with
+the scene, and the zoom cuts off what is at the picture's very edge). The CPU on the phone and the Quest is not
+measured; if the Quest cannot carry the redraw, the way out is to keep the measure and move the Quest's picture
+layer (its quad's pose) instead of redrawing the pixels. The lines marked `shortcut:` in
+`stabilize.cpp` (the peak line, the agreement) are first guesses from these recordings.
+
+## Scan screen and spectrum
+
+2026-12-20. The phone's and the Quest's Channels screen is a scan screen: the band's spectrum on the left, the
+channel list on the right.
+
+- **Survey and scan.** `Radio::survey(low_band)` (Android only) is a scan that loops: pass after pass until a
+  pick, Stop or leaving, each pass dropping the pilots it did not see. `Radio::scan()` is as before, one pass and then
+  watch: the web version and the tools use it. The low band is read at the start of each pass.
+- **Steps.** 40 MS/s, 20 MHz apart: 15 steps (5652 to 5932 MHz), 29 with the low band (5370 to 5630 MHz, scanned after the main band; `scan()` for the web and tools always takes it, 29 steps). On
+  the simulator a pass takes about 2 s, about 5 s with the low band.
+- **Band picture.** fpvDROID's `BandMap` (upstream 6f9343c, `native/dsp/spectrum.cpp`): 5300 to 6000 MHz in 0.5 MHz
+  bins, each step's 12 ms spectrum fed into it. `Radio::spectrum_json` gives it to the app (`Native.spectrum`); the
+  chart rules (axis, peak labels) are in `Spectrum.kt`.
+- **Quest.** Opening the menu does not scan; Scan starts it. Closing the menu window (Home included) during a scan
+  ends it and goes back to the channel watched before.
+- **Test.** `kp_live --survey` and `--low-band-at S` (low band on after S seconds); ctest `sim` has a survey case
+  (passes never go down, 15 then 29 steps, the picture peaks at the VTX), `spectrum` the band picture's tests.
+
+Not verified: nothing of this on a phone, a Quest or a real adapter; the simulator's times above are the only ones.
+
+## Two antennas
+
+The RTL8812BU sends both of its antennas in every sample. Settings → Video → Diversity, **Combine** (the default
+in the app; one antenna in `kp_live` and the web version; `kp_live --antennas 2`) adds them in phase before the
+FM demodulator, each weighted by how clean it is (`native/dsp/combine.h`): the picture holds through fades that
+take out one antenna. The scan still listens on antenna A.
+
+How clean an antenna is, and the phase between the two, are measured in the 10 MHz around the carrier, not over the
+whole stream (2026-12-16; `combine.h`). Over the whole stream a weak carrier is under the estimate's floor, more so
+at 40 MS/s, and whatever else is in the stream counts as carrier: with the chip tuned beside the channel a tone
+16.4 MHz over its centre did, and two antennas were worse than one. Recorded R4 VTX at the edge, both antennas under
+the noise, lines that find their hsync with an 8 MHz channel filter (the weak start's), before → after: `rec/edge-gone` (20 MS/s)
+41.0 → 54.2 %; `rec/snow20` 18.3 → 19.7 % and the picture over its noise -4.2 → -3.8 dB; `rec/snow40` (the same
+spot at 40 MS/s, the chip beside the channel) 6.0 → 16.2 % and -6.9 → -2.3 dB. Strong takes decode as before. It
+costs the combiner a third more (PC: 30 → 41 ms a second of signal at 20 MS/s, 60 → 85 at 40).
+
+Diversity **Best** (`kp_live --antennas best`, `kp_replay --select`; debug: `--es diversity best|combine`, and
+`--ei antennas 1` for antenna A alone, which the settings no longer offer) receives on one antenna at a time,
+for about one antenna's CPU: the cleaner one (the combiner's select mode: its sums over an eighth of the
+samples, a change of antenna carries the carrier's phase through, so it is free). The status then has
+`ant_active` (0 = A, 1 = B) and the readout marks that antenna.
+Measured on this PC (2026-12-01): analog, combine 58 ms per second of signal, best 16 ms; `ab-move` frames of
+600: A 489, B 558, best 584, combined 585, and with noise added best gets about a third of what combining adds
+over the better antenna (348 against 315 and 413); picture noise on the still take with noise added: combined
+2.0 to 2.3 dB cleaner than the better antenna, best 0.1 to 0.5 dB. Not measured on a phone or a Quest.
+
+While watching with both, the app's label ends with `A x B y dB` (status `ant_snr_db`): each antenna's carrier
+over its noise as the combiner measures it, mean power over mean power for the last second. It is for telling
+the antennas apart and seeing a fade, not a CNR to quote: a clean signal on the bench reads 12-14 dB (the
+video's fast edges are not constant in amplitude after the receiver's filter and count as noise), the moving
+take 6-10 dB (A) and 8-12 dB (B), the still take with noise added to 8 dB CNR 4-6 dB.
+
+```sh
+build/desktop/kp_live --watch 5769 --antennas 2 --record 5 rec/take   # rec/take.cs16 + take-b.cs16 + take.json
+scripts/antennas.sh rec/take.cs16          # antenna A alone, B alone, both combined: frames and lines locked
+build/desktop/kp_replay rec/take.cs16 --b rec/take-b.cs16 --frames | ffplay ...
+ctest --test-dir build/desktop -L kp       # the combiner's self-check (ninja -C build/desktop kp_combine_test first)
+```
+
+Measured on the PC (T3U Plus, R4 NTSC VTX, 2026-11-30; `scripts/antennas.sh`):
+
+| take | antenna A | antenna B | combined |
+|---|---|---|---|
+| 10 s, VTX moved around | 489 frames, 3 lock losses, 89.4 % lines | 558, 0, 91.9 % | 585, 0, 95.8 % |
+| 5 s still, + noise to 8 dB CNR (`--cnr 8`) | 233, 2, 0 % | 268, 0, 92.4 % | 295, 0, 96.0 % |
+| the same at 6 dB CNR | 211, 4, 0 % | 247, 5, 0 % | 285, 0, 94.4 % |
+
+On these adapters antenna B does not lead A (0.4 samples or less; `Combiner::kLeadNs`). The combiner costs
+half as much again as the demodulator (61 ms per second of IQ on a Ryzen 9 7900). Not yet measured on the phone.

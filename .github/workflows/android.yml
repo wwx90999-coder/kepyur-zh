@@ -1,0 +1,63 @@
+# Build the phone and Quest debug APKs on every push to main and publish them as the rolling "main" pre-release
+# (tag main-latest, replaced each time). Versioned releases: release.yml.
+name: android
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: main-apk
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # devourer only: its own submodules are vendor driver trees the build does not use
+      - name: Submodules
+        run: |
+          git submodule update --init third_party/libusb third_party/wifi-sdr
+          git -C third_party/wifi-sdr submodule update --init external/devourer
+
+      - uses: cachix/install-nix-action@v32
+      # the Nix store between runs: the mipsel cross binutils are not in cache.nixos.org (built from source)
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
+        with:
+          use-flakehub: false
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('android/**/*.kts', 'android/gradle.properties') }}
+          restore-keys: gradle-
+
+      # the toolchain (Android SDK/NDK, JDK, Gradle, CMake, mipsel binutils) comes from shell.nix
+      - name: Build
+        run: nix-shell --run "cd android && gradle --no-daemon -q assemblePhoneDebug assembleQuestDebug"
+
+      - name: Publish the main release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/phone/debug/app-phone-debug.apk kepyur-main.apk
+          cp android/app/build/outputs/apk/quest/debug/app-quest-debug.apk kepyur-main-quest.apk
+          short=$(git rev-parse --short HEAD)
+          {
+            echo "Debug APKs built from \`main\` at ${short}:"
+            echo
+            git log -1 --format='%s'
+            echo
+            echo "Rolling build, replaced on every push to main. Install: \`adb install -r kepyur-main.apk\` (phone) or \`kepyur-main-quest.apk\` (Quest)."
+          } > notes.md
+          gh release delete main-latest --yes --cleanup-tag || true
+          gh release create main-latest kepyur-main.apk kepyur-main-quest.apk --prerelease --target "$GITHUB_SHA" \
+            --title "main (${short})" --notes-file notes.md
