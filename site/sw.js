@@ -7,7 +7,7 @@
 import { cacheName, shouldCache, cachesToDelete } from './swcache.js';
 
 // scripts/build-web.sh writes the build's commit here: the cache's name, known offline, and a new sw.js per deploy
-const BUILD = '7feb5e0';
+const BUILD = '7feb5e0-zh2';
 const CACHE = cacheName(BUILD);
 
 self.addEventListener('install', (event) => {
