@@ -45,7 +45,7 @@
     </div>
   {:else}
     <div class="idlebar">
-      <div class="grow"><Button label={scanned ? 'Rescan' : 'Scan'} icon="refresh" small onclick={() => app.scanFor()} /></div>
+      <div class="grow"><Button label={scanned ? t('Rescan') : t('Scan')} icon="refresh" small onclick={() => app.scanFor()} /></div>
     </div>
   {/if}
   <div class="rule"></div>
@@ -63,7 +63,7 @@
       <div class="empty">
         <h3>{scanned ? t('Nothing found') : t('Scan to find your video')}</h3>
         <p>{scanned ? t('Is the drone powered, and its video transmitter on?') : t('Scan looks across the 5.8 GHz bands.')}</p>
-        <Button label={scanned ? 'Rescan' : 'Scan'} icon="refresh" primary small onclick={() => app.scanFor()} />
+        <Button label={scanned ? t('Rescan') : t('Scan')} icon="refresh" primary small onclick={() => app.scanFor()} />
       </div>
     {:else}
       {#each rows as p (p.mhz)}

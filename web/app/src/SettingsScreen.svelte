@@ -78,12 +78,12 @@
           onselect={(i) => setLang(i === 0 ? 'zh' : 'en')} /></div>
       </div>
       <div class="row">
-        <div class="col"><div class="head"><b>Adapter</b></div><p class="mono2">{adapter}</p></div>
+        <div class="col"><div class="head"><b>{t('Adapter')}</b></div><p class="mono2">{adapter}</p></div>
         {#if app.state === AppState.RUNNING}<span class="ready"><Icon name="check" size={18} />{t('Ready')}</span>{/if}
       </div>
       <div class="row">
         <div class="col"><div class="head"><b>{t('Report a problem')}</b></div><p>{t("Copies the app's log. Paste it into your report.")}</p></div>
-        <Button label={copied ? 'Copied' : 'Copy log'} small onclick={copyLog} />
+        <Button label={copied ? t('Copied') : t('Copy log')} small onclick={copyLog} />
       </div>
       <button class="dev" aria-expanded={dev} onclick={() => (dev = !dev)}>
         <span class="chev" class:open={dev}><Icon name="back" size={18} /></span>Developer tools
